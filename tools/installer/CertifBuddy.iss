@@ -20,6 +20,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallInCurrentProcessMode=x64compatible
+CloseApplications=yes
 OutputBaseFilename=CertifBuddy-{#CertifBuddyVersion}-Setup
 OutputDir={#SourceDir}\output
 Compression=lzma2
