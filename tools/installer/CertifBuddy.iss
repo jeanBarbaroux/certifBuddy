@@ -4,7 +4,7 @@
   #define CertifBuddyVersion "1.0.0"
 #endif
 
-#define AppId "{5A8A9F52-53C1-4D67-A7A2-5A7D37A8F16D}"
+#define AppId "{{5A8A9F52-53C1-4D67-A7A2-5A7D37A8F16D}}"
 #define AppName "Certif Buddy"
 #define AppExeName "CertifBuddy.Desktop.exe"
 #define CliExeName "CertifBuddy.Decks.exe"
@@ -19,7 +19,7 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
-ArchitecturesInstallInCurrentProcessMode=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 OutputBaseFilename=CertifBuddy-{#CertifBuddyVersion}-Setup
 OutputDir={#SourceDir}\output
@@ -40,7 +40,7 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 
 [Run]
-Filename: "{tmp}\windowsdesktop-runtime-10-x64.exe"; Parameters: "/install /quiet /norestart"; Verb: "runas"; Description: "Installer le runtime Microsoft .NET Desktop 10 x64"; Check: NeedsDesktopRuntime; Flags: waituntilterminated; StatusMsg: "Installation du runtime Microsoft .NET Desktop 10 x64..."
+Filename: "{tmp}\windowsdesktop-runtime-10-x64.exe"; Parameters: "/install /quiet /norestart"; Verb: "runas"; Description: "Installer le runtime Microsoft .NET Desktop 10 x64"; Check: NeedsDesktopRuntime; Flags: shellexec waituntilterminated; StatusMsg: "Installation du runtime Microsoft .NET Desktop 10 x64..."
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Configure-CertifBuddy.ps1"" -CliPath ""{app}\{#CliExeName}""{code:GetConfigurationSwitches}"; Flags: runhidden waituntilterminated; StatusMsg: "Configuration du PATH et de GitHub Copilot CLI..."
 
 [UninstallRun]
