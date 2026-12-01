@@ -5,26 +5,28 @@ using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
-using System.Diagnostics;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 
 namespace CertifBuddy.Desktop;
 
-public sealed class UpdateClient : IDisposable
+internal sealed class UpdateClient : IDisposable
 {
     private const string MetadataUrl = "https://certifbuddy.blob.core.windows.net/certifbuddy/latest.json";
+    private const string ReleaseBaseUrl = "https://certifbuddy.blob.core.windows.net/certifbuddy/releases/";
     private readonly HttpClient _httpClient;
     private readonly Func<string, bool>? _verifySignature;
+    private readonly bool _ownsHttpClient;
 
     internal UpdateClient(HttpClient? httpClient = null, Func<string, bool>? verifySignature = null)
     {
-        _httpClient = httpClient ?? new HttpClient();
-        _httpClient.Timeout = TimeSpan.FromSeconds(5);
+        _ownsHttpClient = httpClient is null;
+        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
         _httpClient.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true };
         _verifySignature = verifySignature ?? VerifyAuthenticodeSignature;
     }
 
-    public async Task<UpdateResult> CheckAndOfferAsync(
+    internal async Task<UpdateResult> CheckAndOfferAsync(
         string downloadDirectory,
         Func<UpdateMetadata, Task<bool>>? confirm = null,
         CancellationToken cancellationToken = default)
@@ -44,9 +46,15 @@ public sealed class UpdateClient : IDisposable
             {
                 return UpdateResult.Failed("Les informations de mise à jour sont invalides.");
             }
-            if (!Version.TryParse(GetApplicationVersion(), out var current) ||
-                !Version.TryParse(metadata.Version, out var available) ||
-                available <= current)
+            if (!Version.TryParse(GetApplicationVersion(), out var current))
+            {
+                return UpdateResult.Failed("La version de Certif Buddy est invalide.");
+            }
+            if (!Version.TryParse(metadata.Version, out var available))
+            {
+                return UpdateResult.Failed("La version de mise à jour est invalide.");
+            }
+            if (available <= current)
             {
                 return UpdateResult.Current();
             }
@@ -55,35 +63,43 @@ public sealed class UpdateClient : IDisposable
                 return UpdateResult.Cancelled();
             }
 
+            Directory.CreateDirectory(downloadDirectory);
             var installerPath = Path.Combine(downloadDirectory,
                 $"CertifBuddy-{metadata.Version}-Setup.exe");
-            using var installerResponse = await _httpClient.GetAsync(metadata.Url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            if (!installerResponse.IsSuccessStatusCode)
+            var failure = await DownloadVerifiedInstallerAsync(metadata, installerPath, cancellationToken);
+            if (failure is not null)
             {
-                return UpdateResult.Failed("L’installateur de mise à jour n’a pas pu être téléchargé.");
-            }
-            await using (var source = await installerResponse.Content.ReadAsStreamAsync(cancellationToken))
-            await using (var destination = File.Create(installerPath))
-            {
-                await source.CopyToAsync(destination, cancellationToken);
-            }
-            if (!VerifySha256(installerPath, metadata.Sha256))
-            {
-                return UpdateResult.Failed("L’empreinte de l’installateur ne correspond pas.");
-            }
-            if (_verifySignature is not null && !_verifySignature(installerPath))
-            {
-                return UpdateResult.Failed("La signature de l’installateur n’a pas pu être vérifiée.");
+                return UpdateResult.Failed(failure);
             }
             return UpdateResult.Ready(installerPath);
         }
-        catch (Exception)
+        catch (HttpRequestException)
         {
             return UpdateResult.Failed("La recherche de mise à jour a échoué.");
         }
+        catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return UpdateResult.Failed("La recherche de mise à jour a dépassé le délai imparti.");
+        }
+        catch (JsonException)
+        {
+            return UpdateResult.Failed("Les informations de mise à jour ne sont pas un JSON valide.");
+        }
+        catch (IOException)
+        {
+            return UpdateResult.Failed("L’installateur de mise à jour n’a pas pu être enregistré localement.");
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return UpdateResult.Failed("L’accès au dossier de mise à jour est refusé.");
+        }
+        catch (CryptographicException)
+        {
+            return UpdateResult.Failed("La signature de l’installateur n’a pas pu être vérifiée.");
+        }
     }
 
-    public static string GetApplicationVersion()
+    internal static string GetApplicationVersion()
     {
         var informationalVersion =
             typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
@@ -99,9 +115,12 @@ public sealed class UpdateClient : IDisposable
     {
         if (!Version.TryParse(metadata.Version, out var version) ||
             version.Build < 0 ||
-            string.IsNullOrWhiteSpace(metadata.Url) ||
             !Uri.TryCreate(metadata.Url, UriKind.Absolute, out var uri) ||
             uri.Scheme != Uri.UriSchemeHttps ||
+            !string.Equals(
+                metadata.Url,
+                $"{ReleaseBaseUrl}{metadata.Version}/CertifBuddy-{metadata.Version}-Setup.exe",
+                StringComparison.Ordinal) ||
             string.IsNullOrWhiteSpace(metadata.Sha256) ||
             metadata.Sha256.Length != 64)
         {
@@ -118,8 +137,59 @@ public sealed class UpdateClient : IDisposable
         return string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase);
     }
 
+    private async Task<string?> DownloadVerifiedInstallerAsync(
+        UpdateMetadata metadata,
+        string installerPath,
+        CancellationToken cancellationToken)
+    {
+        var temporaryPath = $"{installerPath}.download";
+        try
+        {
+            using var response = await _httpClient.GetAsync(
+                metadata.Url,
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellationToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                return "L’installateur de mise à jour n’a pas pu être téléchargé.";
+            }
+            await using (var source = await response.Content.ReadAsStreamAsync(cancellationToken))
+            await using (var destination = File.Create(temporaryPath))
+            {
+                await source.CopyToAsync(destination, cancellationToken);
+            }
+            if (!VerifySha256(temporaryPath, metadata.Sha256))
+            {
+                return "L’empreinte de l’installateur ne correspond pas.";
+            }
+            if (_verifySignature is not null && !_verifySignature(temporaryPath))
+            {
+                return "La signature de l’installateur n’a pas pu être vérifiée.";
+            }
+
+            File.Move(temporaryPath, installerPath, overwrite: true);
+            return null;
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+            {
+                File.Delete(temporaryPath);
+            }
+        }
+    }
+
     private static bool VerifyAuthenticodeSignature(string path)
     {
+        var expectedThumbprint = typeof(App).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>()
+            .SingleOrDefault(attribute => attribute.Key == "CertifBuddy.AuthenticodeSignerThumbprint")
+            ?.Value;
+        if (string.IsNullOrWhiteSpace(expectedThumbprint))
+        {
+            return false;
+        }
+
         var fileInfo = new WinTrustFileInfo
         {
             cbStruct = (uint)Marshal.SizeOf<WinTrustFileInfo>(),
@@ -128,28 +198,46 @@ public sealed class UpdateClient : IDisposable
             pgKnownSubject = IntPtr.Zero
         };
         var fileInfoPointer = Marshal.AllocHGlobal(Marshal.SizeOf<WinTrustFileInfo>());
+        var fileInfoInitialized = false;
         try
         {
             Marshal.StructureToPtr(fileInfo, fileInfoPointer, false);
+            fileInfoInitialized = true;
             var trustData = new WinTrustData
             {
                 cbStruct = (uint)Marshal.SizeOf<WinTrustData>(),
                 dwUIChoice = WinTrustDataNone,
-                fdwRevocationChecks = 0,
+                fdwRevocationChecks = WinTrustRevocationCheckWholeChain,
                 dwUnionChoice = 1,
                 dwStateAction = 0,
-                dwProvFlags = 0,
+                dwProvFlags = WinTrustRevocationCheckChainExcludeRoot,
                 pwszURLReference = IntPtr.Zero,
                 hWVTStateData = IntPtr.Zero,
                 pPolicyCallbackData = IntPtr.Zero,
                 pSIPClientData = IntPtr.Zero,
-                pInfo = fileInfoPointer
+                pInfo = fileInfoPointer,
+                pSignatureSettings = IntPtr.Zero
             };
             var actionGuid = WinTrustActionGuid;
-            return WinVerifyTrust(IntPtr.Zero, ref actionGuid, ref trustData) == 0;
+            if (WinVerifyTrust(IntPtr.Zero, ref actionGuid, ref trustData) != 0)
+            {
+                return false;
+            }
+
+#pragma warning disable SYSLIB0057 // Extract the signer certificate embedded in this Authenticode-signed file.
+            using var certificate = X509Certificate.CreateFromSignedFile(path);
+#pragma warning restore SYSLIB0057
+            return string.Equals(
+                certificate.GetCertHashString(),
+                expectedThumbprint,
+                StringComparison.OrdinalIgnoreCase);
         }
         finally
         {
+            if (fileInfoInitialized)
+            {
+                Marshal.DestroyStructure<WinTrustFileInfo>(fileInfoPointer);
+            }
             Marshal.FreeHGlobal(fileInfoPointer);
         }
     }
@@ -157,6 +245,8 @@ public sealed class UpdateClient : IDisposable
     private static readonly Guid WinTrustActionGuid =
         new("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
     private const uint WinTrustDataNone = 2;
+    private const uint WinTrustRevocationCheckWholeChain = 1;
+    private const uint WinTrustRevocationCheckChainExcludeRoot = 0x80;
 
     [DllImport("wintrust.dll", ExactSpelling = true)]
     private static extern int WinVerifyTrust(IntPtr hwnd, ref Guid pgActionID, ref WinTrustData pWTD);
@@ -165,7 +255,7 @@ public sealed class UpdateClient : IDisposable
     private struct WinTrustFileInfo
     {
         public uint cbStruct;
-        public string pcwszFilePath;
+        [MarshalAs(UnmanagedType.LPWStr)] public string pcwszFilePath;
         public IntPtr hFile;
         public IntPtr pgKnownSubject;
     }
@@ -185,19 +275,26 @@ public sealed class UpdateClient : IDisposable
         public IntPtr pwszURLReference;
         public uint dwProvFlags;
         public uint dwUIContext;
+        public IntPtr pSignatureSettings;
     }
 
-    public void Dispose() => _httpClient.Dispose();
+    public void Dispose()
+    {
+        if (_ownsHttpClient)
+        {
+            _httpClient.Dispose();
+        }
+    }
 }
 
-public sealed class UpdateMetadata
+internal sealed class UpdateMetadata
 {
     public string Version { get; init; } = "";
     public string Url { get; init; } = "";
     public string Sha256 { get; init; } = "";
 }
 
-public sealed class UpdateResult
+internal sealed class UpdateResult
 {
     public UpdateResultKind Kind { get; }
     public string? InstallerPath { get; }
@@ -216,7 +313,7 @@ public sealed class UpdateResult
     internal static UpdateResult Cancelled() => new(UpdateResultKind.Cancelled);
 }
 
-public enum UpdateResultKind
+internal enum UpdateResultKind
 {
     Ready,
     Failed,

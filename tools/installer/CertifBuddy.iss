@@ -14,25 +14,23 @@ AppId={#AppId}
 AppName={#AppName}
 AppVersion={#CertifBuddyVersion}
 AppPublisher=Magellan
-DefaultDirName={autopf}\Certif Buddy
+DefaultDirName={userpf}\Certif Buddy
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallInCurrentProcessMode=x64compatible
 OutputBaseFilename=CertifBuddy-{#CertifBuddyVersion}-Setup
-OutputDir=output
+OutputDir={#SourceDir}\output
 Compression=lzma2
 SolidCompression=yes
-SignTool=Authenticode $p
-SignedUninstaller=yes
 ChangesEnvironment=yes
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExeName}
 
 [Files]
-Source: "{#SourceDir}\publish\desktop\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
-Source: "{#SourceDir}\publish\cli\{#CliExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\desktop\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+Source: "{#SourceDir}\cli\{#CliExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\tools\installer\Configure-CertifBuddy.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\prerequisites\windowsdesktop-runtime-10-x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsDesktopRuntime
 
@@ -41,8 +39,11 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 
 [Run]
-Filename: "{tmp}\windowsdesktop-runtime-10-x64.exe"; Description: "Installer le runtime Microsoft .NET Desktop 10 x64"; Check: NeedsDesktopRuntime; StatusMsg: "Installation du runtime Microsoft .NET Desktop 10 x64..."
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Configure-CertifBuddy.ps1"" -CliPath ""{app}\{#CliExeName}""{code:GetConfigurationSwitches}"; Flags: runhidden; StatusMsg: "Configuration du PATH et de GitHub Copilot CLI..."
+Filename: "{tmp}\windowsdesktop-runtime-10-x64.exe"; Parameters: "/install /quiet /norestart"; Verb: "runas"; Description: "Installer le runtime Microsoft .NET Desktop 10 x64"; Check: NeedsDesktopRuntime; Flags: waituntilterminated; StatusMsg: "Installation du runtime Microsoft .NET Desktop 10 x64..."
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Configure-CertifBuddy.ps1"" -CliPath ""{app}\{#CliExeName}""{code:GetConfigurationSwitches}"; Flags: runhidden waituntilterminated; StatusMsg: "Configuration du PATH et de GitHub Copilot CLI..."
+
+[UninstallRun]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Configure-CertifBuddy.ps1"" -CliPath ""{app}\{#CliExeName}"" -Uninstall -Silent"; Flags: runhidden waituntilterminated
 
 [Tasks]
 Name: addpath; Description: "Ajouter le dossier de Certif Buddy au PATH utilisateur"; Flags: checkedonce
@@ -50,37 +51,46 @@ Name: registermcp; Description: "Enregistrer Certif Buddy MCP auprès de GitHub 
 
 [Code]
 var
-  PreviousPathChoice: Boolean;
-  PreviousMcpChoice: Boolean;
-  CopilotCliDetected: Boolean;
-
-function InitializeSetup(): Boolean;
-begin
-  PreviousPathChoice := RegValueExists(HKCU, 'Software\CertifBuddy', 'AddCliToPath') and
-                       (RegQueryDWordValue(HKCU, 'Software\CertifBuddy', 'AddCliToPath', PreviousPathChoice) = 0);
-  PreviousMcpChoice := RegValueExists(HKCU, 'Software\CertifBuddy', 'RegisterMcp') and
-                       (RegQueryDWordValue(HKCU, 'Software\CertifBuddy', 'RegisterMcp', PreviousMcpChoice) = 0);
-  CopilotCliDetected := FileExists(ExpandConstant('{commonpf64}\GitHub Copilot\copilot.exe')) or
-                        FileExists(ExpandConstant('{userpf}\GitHub Copilot\copilot.exe'));
-  Result := True;
-end;
+  PreviousTasks: String;
 
 function NeedsDesktopRuntime: Boolean;
+var
+  Versions: TArrayOfString;
+  I: Integer;
 begin
-  Result := not RegKeyExists(HKLM64, 'SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App\10.0', 'Version');
-  if not Result then
+  Result := True;
+  if RegGetSubkeyNames(HKLM64,
+     'SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App',
+     Versions) then
   begin
-    Result := not FileExists(ExpandConstant('{tmp}\windowsdesktop-runtime-10-x64.exe'));
+    for I := 0 to GetArrayLength(Versions) - 1 do
+      if (Versions[I] = '10.0') or (Pos('10.0.', Versions[I]) = 1) then
+      begin
+        Result := False;
+        Exit;
+      end;
   end;
 end;
 
 function GetConfigurationSwitches(Param: String): String;
 begin
-  Result := '';
-  if IsTaskSelected('addpath') then
+  Result := ' -PathOptionSpecified -McpOptionSpecified';
+  if WizardIsTaskSelected('addpath') then
     Result := Result + ' -AddToPath';
-  if IsTaskSelected('registermcp') then
+  if WizardIsTaskSelected('registermcp') then
     Result := Result + ' -RegisterMcp';
   if WizardSilent then
     Result := Result + ' -Silent';
+end;
+
+procedure InitializeWizard;
+begin
+  PreviousTasks := GetPreviousData('Tasks', '');
+  if PreviousTasks <> '' then
+    WizardSelectTasks(PreviousTasks);
+end;
+
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  SetPreviousData(PreviousDataKey, 'Tasks', WizardSelectedTasks(False));
 end;

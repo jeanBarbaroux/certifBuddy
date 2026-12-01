@@ -2,6 +2,8 @@ using System.Windows;
 using System.Windows.Threading;
 using System.IO;
 using System.Diagnostics;
+using System.ComponentModel;
+using System.Security;
 using CertifBuddy.Core;
 using CertifBuddy.Infrastructure;
 
@@ -167,14 +169,22 @@ public partial class App : Application
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "CertifBuddy",
             "Updates");
-        Directory.CreateDirectory(downloadDirectory);
         var result = await updateClient.CheckAndOfferAsync(
             downloadDirectory,
             async metadata => await Dispatcher.InvokeAsync(() => MessageBox.Show(
-                $"Une nouvelle version de Certif Buddy ({metadata.Version}) est disponible. Voulez-vous la télécharger et lancer la mise à jour ?",
-                UiText.Get("ApplicationTitle"),
+                UiText.Format("UpdateAvailablePrompt", UiResources.CurrentLanguage, metadata.Version),
+                UiText.Get("ApplicationTitle", UiResources.CurrentLanguage),
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Information) == MessageBoxResult.Yes));
+        if (result.Kind == UpdateResultKind.Failed)
+        {
+            await Dispatcher.InvokeAsync(() => MessageBox.Show(
+                UiText.Get("UpdateCheckFailedMessage", UiResources.CurrentLanguage),
+                UiText.Get("UpdateCheckFailedTitle", UiResources.CurrentLanguage),
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning));
+            return;
+        }
         if (result.Kind != UpdateResultKind.Ready)
         {
             return;
@@ -184,11 +194,12 @@ public partial class App : Application
         {
             Process.Start(new ProcessStartInfo(result.InstallerPath!) { UseShellExecute = true });
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is
+            Win32Exception or InvalidOperationException or UnauthorizedAccessException or IOException or SecurityException)
         {
             await Dispatcher.InvokeAsync(() => MessageBox.Show(
-                $"La mise à jour n’a pas pu être lancée : {exception.Message}",
-                UiText.Get("ApplicationTitle"),
+                UiText.Format("UpdateLaunchFailed", UiResources.CurrentLanguage, exception.Message),
+                UiText.Get("ApplicationTitle", UiResources.CurrentLanguage),
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning));
         }

@@ -6,6 +6,10 @@ parameters:
     displayName: 'Version majeure.mineure (exemple: 1.2)'
     type: string
     default: ''
+  - name: initializeLatest
+    displayName: 'Initialiser explicitement latest.json (première publication uniquement)'
+    type: boolean
+    default: false
 
 variables:
   azureServiceConnection: certifbuddy-azure
@@ -14,7 +18,7 @@ variables:
   signingSecureFile: certifbuddy-authenticode.pfx
   desktopRuntimeSecureFile: windowsdesktop-runtime-10-x64.exe
   publishDirectory: '$(Build.ArtifactStagingDirectory)\installer'
-  historyDirectory: '$(Pipeline.Workspace)\release-history'
+  authenticodeExpectedPublisher: $(AuthenticodeExpectedPublisher)
 
 pool:
   name: certifbuddy-mdp
@@ -48,18 +52,25 @@ stages:
                     pwsh: true
                     targetType: inline
                     script: |
-                      if ('${{ parameters.majorMinor }}' -notmatch '^\d+\.\d+$') {
+                      if ([string]::IsNullOrWhiteSpace($env:MAJOR_MINOR) -or $env:MAJOR_MINOR -notmatch '^\d+\.\d+$') {
                           throw 'Major and minor are required, for example 1.2.'
                       }
+                      $parts = $env:MAJOR_MINOR.Split('.')
+                      if ([long]$parts[0] -gt 65534 -or [long]$parts[1] -gt 65534) {
+                          throw 'Major and minor components must be between 0 and 65534.'
+                      }
+                      Write-Host "##vso[task.setvariable variable=MajorMinor;isReadonly=true]$env:MAJOR_MINOR"
                   env:
                     MAJOR_MINOR: ${{ parameters.majorMinor }}
 
-                - task: PowerShell@2
+                - task: AzureCLI@2
                   displayName: Resolve and reserve release version
                   inputs:
-                    pwsh: true
-                    filePath: tools\deployment\Resolve-ReleaseVersion.ps1
-                    arguments: '-MajorMinor "${{ parameters.majorMinor }}" -HistoryDirectory "$(historyDirectory)"'
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: pscore
+                    scriptLocation: scriptPath
+                    scriptPath: tools\deployment\Resolve-ReleaseVersion.ps1
+                    arguments: '-MajorMinor "$(MajorMinor)" -StorageAccount "$(storageAccount)" -Container "$(storageContainer)"'
 
                 - task: PowerShell@2
                   displayName: Prepare versioned skill
@@ -74,7 +85,9 @@ stages:
                     pwsh: true
                     targetType: inline
                     script: |
+                      $ErrorActionPreference = 'Stop'
                       dotnet restore .\CertifBuddy.sln
+                      if ($LASTEXITCODE -ne 0) { throw 'Dependency restore failed.' }
                       dotnet test .\CertifBuddy.Tests\CertifBuddy.Tests.csproj --configuration Release --logger trx --results-directory "$(Agent.TempDirectory)\test-results"
                       if ($LASTEXITCODE -ne 0) { throw 'Application tests failed.' }
 
@@ -86,6 +99,34 @@ stages:
                     testResultsFiles: '$(Agent.TempDirectory)\test-results\*.trx'
                     failTaskOnFailedTests: true
 
+                - task: DownloadSecureFile@1
+                  name: authenticodeCertificate
+                  displayName: Download Authenticode certificate
+                  inputs:
+                    secureFile: $(signingSecureFile)
+
+                - task: PowerShell@2
+                  displayName: Read trusted Authenticode signer
+                  inputs:
+                    pwsh: true
+                    targetType: inline
+                    script: |
+                      $ErrorActionPreference = 'Stop'
+                      if ([string]::IsNullOrWhiteSpace($env:PFX_PASSWORD)) { throw 'Configure secret variable AuthenticodeCertificatePassword.' }
+                      $password = ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force
+                      $pfxData = Get-PfxData -FilePath $env:PFX_PATH -Password $password
+                      $certificates = @($pfxData.EndEntityCertificates)
+                      if ($certificates.Count -ne 1) { throw 'The signing PFX must have exactly one end-entity certificate.' }
+                      $certificate = $certificates[0]
+                      $now = Get-Date
+                      if ($certificate.NotBefore -gt $now -or $certificate.NotAfter -le $now) {
+                          throw 'The Authenticode signing certificate is not currently valid.'
+                      }
+                      Write-Host "##vso[task.setvariable variable=AuthenticodeSignerThumbprint;isReadonly=true]$($certificate.Thumbprint)"
+                  env:
+                    PFX_PATH: $(authenticodeCertificate.secureFilePath)
+                    PFX_PASSWORD: $(AuthenticodeCertificatePassword)
+
                 - task: PowerShell@2
                   displayName: Publish desktop and CLI
                   inputs:
@@ -93,15 +134,12 @@ stages:
                     targetType: inline
                     script: |
                       $ErrorActionPreference = 'Stop'
-                      dotnet publish .\CertifBuddy.Desktop\CertifBuddy.Desktop.csproj -c Release -r win-x64 --self-contained false -p:CertifBuddyVersion=$(CertifBuddyVersion) -o "$(publishDirectory)\desktop"
+                      dotnet publish .\CertifBuddy.Desktop\CertifBuddy.Desktop.csproj -c Release -r win-x64 --self-contained false -p:CertifBuddyVersion=$(CertifBuddyVersion) -p:AuthenticodeSignerThumbprint=$(AuthenticodeSignerThumbprint) -o "$(publishDirectory)\desktop"
+                      if ($LASTEXITCODE -ne 0) { throw 'Desktop publication failed.' }
                       dotnet publish .\tools\decks\CertifBuddy.Decks\CertifBuddy.Decks.csproj -c Release -r win-x64 --self-contained false -p:CertifBuddyVersion=$(CertifBuddyVersion) -p:DeckSkillSourceDirectory="$(Agent.TempDirectory)\skill-staging" -o "$(publishDirectory)\cli"
-                      if ($LASTEXITCODE -ne 0) { throw 'Application or CLI publication failed.' }
-
-                - task: DownloadSecureFile@1
-                  name: authenticodeCertificate
-                  displayName: Download Authenticode certificate
-                  inputs:
-                    secureFile: $(signingSecureFile)
+                      if ($LASTEXITCODE -ne 0) { throw 'CLI publication failed.' }
+                      New-Item -ItemType Directory -Path "$(publishDirectory)\tools\installer" -Force | Out-Null
+                      Copy-Item -LiteralPath ".\tools\installer\Configure-CertifBuddy.ps1" -Destination "$(publishDirectory)\tools\installer\Configure-CertifBuddy.ps1"
 
                 - task: DownloadSecureFile@1
                   name: desktopRuntime
@@ -110,7 +148,44 @@ stages:
                     secureFile: $(desktopRuntimeSecureFile)
 
                 - task: PowerShell@2
-                  displayName: Compile and sign installer
+                  displayName: Sign application payload and verify runtime
+                  inputs:
+                    pwsh: true
+                    targetType: inline
+                    script: |
+                      $ErrorActionPreference = 'Stop'
+                      if ([string]::IsNullOrWhiteSpace($env:PFX_PASSWORD)) { throw 'Configure secret variable AuthenticodeCertificatePassword.' }
+                      if ([string]::IsNullOrWhiteSpace($env:EXPECTED_PUBLISHER)) { throw 'Configure AuthenticodeExpectedPublisher.' }
+                      $runtimeSignature = Get-AuthenticodeSignature -LiteralPath "$(desktopRuntime.secureFilePath)"
+                      if ($runtimeSignature.Status -ne 'Valid' -or $runtimeSignature.SignerCertificate.Subject -notlike '*Microsoft Corporation*') {
+                          throw 'The bundled Desktop Runtime is not signed by Microsoft or its signature is invalid.'
+                      }
+                      $windowsKits = Join-Path "${env:ProgramFiles(x86)}" 'Windows Kits\10\bin'
+                      $signtool = Get-ChildItem -LiteralPath $windowsKits -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+                          Where-Object FullName -Match '\\x64\\signtool\.exe$' | Sort-Object FullName -Descending | Select-Object -First 1
+                      if (-not $signtool) { throw 'Windows SDK signtool.exe was not found.' }
+                      $executables = @(Get-ChildItem "$(publishDirectory)\desktop" -Filter '*.exe' -File -Recurse) +
+                          @(Get-ChildItem "$(publishDirectory)\cli" -Filter '*.exe' -File -Recurse)
+                      if ($executables.Count -lt 2) { throw 'Expected both desktop and CLI executables to sign.' }
+                      foreach ($executable in $executables) {
+                          & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f "$(authenticodeCertificate.secureFilePath)" /p $env:PFX_PASSWORD $executable.FullName
+                          if ($LASTEXITCODE -ne 0) { throw "Signing failed: $($executable.Name)" }
+                          & $signtool.FullName verify /pa /all $executable.FullName
+                          if ($LASTEXITCODE -ne 0) { throw "Signature verification failed: $($executable.Name)" }
+                          $signature = Get-AuthenticodeSignature -LiteralPath $executable.FullName
+                          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike "*$($env:EXPECTED_PUBLISHER)*") {
+                              throw "Unexpected or invalid publisher: $($executable.Name)"
+                          }
+                      }
+                      New-Item -ItemType Directory -Path "$(publishDirectory)\prerequisites" -Force | Out-Null
+                      Copy-Item -LiteralPath "$(desktopRuntime.secureFilePath)" -Destination "$(publishDirectory)\prerequisites\windowsdesktop-runtime-10-x64.exe"
+                      $env:PFX_PASSWORD = $null
+                  env:
+                    PFX_PASSWORD: $(AuthenticodeCertificatePassword)
+                    EXPECTED_PUBLISHER: $(authenticodeExpectedPublisher)
+
+                - task: PowerShell@2
+                  displayName: Compile and sign Inno Setup installer
                   inputs:
                     pwsh: true
                     targetType: inline
@@ -118,10 +193,38 @@ stages:
                       $ErrorActionPreference = 'Stop'
                       $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup 6" -Filter ISCC.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
                       if (-not $iscc) { throw 'Inno Setup 6 was not found.' }
-                      New-Item -ItemType Directory -Path "$(publishDirectory)\prerequisites" -Force | Out-Null
-                      Copy-Item -LiteralPath "$(desktopRuntime.secureFilePath)" -Destination "$(publishDirectory)\prerequisites\windowsdesktop-runtime-10-x64.exe"
                       & $iscc.FullName "/DSourceDir=$(publishDirectory)" "/DCertifBuddyVersion=$(CertifBuddyVersion)" ".\tools\installer\CertifBuddy.iss"
                       if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
+                      $installer = Join-Path "$(publishDirectory)\output" "CertifBuddy-$(CertifBuddyVersion)-Setup.exe"
+                      $windowsKits = Join-Path "${env:ProgramFiles(x86)}" 'Windows Kits\10\bin'
+                      $signtool = Get-ChildItem -LiteralPath $windowsKits -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+                          Where-Object FullName -Match '\\x64\\signtool\.exe$' | Sort-Object FullName -Descending | Select-Object -First 1
+                      if (-not $signtool) { throw 'Windows SDK signtool.exe was not found.' }
+                      & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f "$(authenticodeCertificate.secureFilePath)" /p $env:PFX_PASSWORD $installer
+                      if ($LASTEXITCODE -ne 0) { throw 'Installer signing failed.' }
+                      & $signtool.FullName verify /pa /all $installer
+                      if ($LASTEXITCODE -ne 0) { throw 'Installer signature verification failed.' }
+                      $signature = Get-AuthenticodeSignature -LiteralPath $installer
+                      if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike "*$($env:EXPECTED_PUBLISHER)*") {
+                          throw 'Installer has an unexpected or invalid publisher.'
+                      }
+                      $metadata = [ordered]@{
+                          version = '$(CertifBuddyVersion)'
+                          installer = [IO.Path]::GetFileName($installer)
+                          sha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+                      }
+                      $metadata | ConvertTo-Json -Compress |
+                          Set-Content -LiteralPath (Join-Path "$(publishDirectory)\output" "CertifBuddy-$(CertifBuddyVersion).json") -Encoding utf8NoBOM
+                      $env:PFX_PASSWORD = $null
+                  env:
+                    PFX_PASSWORD: $(AuthenticodeCertificatePassword)
+                    EXPECTED_PUBLISHER: $(authenticodeExpectedPublisher)
+
+                - task: PublishPipelineArtifact@1
+                  displayName: Retain signed installer and release metadata
+                  inputs:
+                    targetPath: $(publishDirectory)\output
+                    artifact: certifbuddy-$(CertifBuddyVersion)
 
                 - task: AzureCLI@2
                   displayName: Deploy signed installer and publish metadata
@@ -130,6 +233,7 @@ stages:
                     scriptType: pscore
                     scriptLocation: inlineScript
                     inlineScript: |
-                      $files = Get-ChildItem "$(publishDirectory)\output" -Filter 'CertifBuddy-*-Setup.exe' -File
+                      $files = Get-ChildItem "$(publishDirectory)\output" -Filter "CertifBuddy-$(CertifBuddyVersion)-Setup.exe" -File
                       if ($files.Count -ne 1) { throw 'Expected exactly one signed installer.' }
-                      & tools\deployment\Deploy-InnoSetupRelease.ps1 -Installer $files[0].FullName -Version "$(CertifBuddyVersion)" -StorageAccount "$(storageAccount)" -Container "$(storageContainer)"
+                      $initialize = '${{ parameters.initializeLatest }}' -eq 'true'
+                      & tools\deployment\Deploy-InnoSetupRelease.ps1 -Installer $files[0].FullName -Version "$(CertifBuddyVersion)" -StorageAccount "$(storageAccount)" -Container "$(storageContainer)" -ExpectedPublisher "$(authenticodeExpectedPublisher)" -InitializeLatest:$initialize

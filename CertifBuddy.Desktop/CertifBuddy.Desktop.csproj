@@ -23,6 +23,9 @@
     <ItemGroup>
         <Using Remove="System.Windows.Forms" />
         <Using Remove="System.Drawing" />
+        <AssemblyMetadata Include="CertifBuddy.AuthenticodeSignerThumbprint"
+                          Value="$(AuthenticodeSignerThumbprint)"
+                          Condition="'$(AuthenticodeSignerThumbprint)' != ''" />
     </ItemGroup>
 
     <ItemGroup>

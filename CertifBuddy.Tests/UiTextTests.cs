@@ -15,6 +15,15 @@ public sealed class UiTextTests
     }
 
     [TestMethod]
+    public void UpdateMessages_AreLocalizedInBothLanguages()
+    {
+        Assert.AreEqual("Mise à jour indisponible", UiText.Get("UpdateCheckFailedTitle", "fr"));
+        Assert.AreEqual("Update unavailable", UiText.Get("UpdateCheckFailedTitle", "en"));
+        StringAssert.Contains(UiText.Format("UpdateAvailablePrompt", "fr", "1.2.3"), "1.2.3");
+        StringAssert.Contains(UiText.Format("UpdateAvailablePrompt", "en", "1.2.3"), "1.2.3");
+    }
+
+    [TestMethod]
     public void Get_EveryCatalogEntryHasFrenchAndEnglishText()
     {
         foreach (var key in UiText.Keys)
