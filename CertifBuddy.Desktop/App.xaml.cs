@@ -1,5 +1,7 @@
 using System.Windows;
 using System.Windows.Threading;
+using System.IO;
+using System.Diagnostics;
 using CertifBuddy.Core;
 using CertifBuddy.Infrastructure;
 
@@ -53,6 +55,7 @@ public partial class App : Application
             SynchronizeStartupRegistration(startupRegistration, settings.LaunchAtStartup);
             var mainWindow = new MainWindow(assistantSession, localStore, startupRegistration);
             MainWindow = mainWindow;
+            _ = CheckForUpdateAfterStartupAsync();
             var listenerTask = _singleInstanceCoordinator.StartActivationListener(
                 () => Dispatcher.BeginInvoke(ActivateMainWindow));
             _ = ObserveActivationListenerAsync(listenerTask);
@@ -155,6 +158,40 @@ public partial class App : Application
         }
 
         mainWindow.Activate();
+    }
+
+    private async Task CheckForUpdateAfterStartupAsync()
+    {
+        using var updateClient = new UpdateClient();
+        var downloadDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "CertifBuddy",
+            "Updates");
+        Directory.CreateDirectory(downloadDirectory);
+        var result = await updateClient.CheckAndOfferAsync(
+            downloadDirectory,
+            async metadata => await Dispatcher.InvokeAsync(() => MessageBox.Show(
+                $"Une nouvelle version de Certif Buddy ({metadata.Version}) est disponible. Voulez-vous la télécharger et lancer la mise à jour ?",
+                UiText.Get("ApplicationTitle"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Information) == MessageBoxResult.Yes));
+        if (result.Kind != UpdateResultKind.Ready)
+        {
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(result.InstallerPath!) { UseShellExecute = true });
+        }
+        catch (Exception exception)
+        {
+            await Dispatcher.InvokeAsync(() => MessageBox.Show(
+                $"La mise à jour n’a pas pu être lancée : {exception.Message}",
+                UiText.Get("ApplicationTitle"),
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning));
+        }
     }
 
     private async Task ObserveActivationListenerAsync(Task listenerTask)

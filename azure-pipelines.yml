@@ -2,24 +2,20 @@ trigger: none
 pr: none
 
 parameters:
-  - name: applicationVersion
-    displayName: 'Version ClickOnce (exemple : 1.0.0.5)'
+  - name: majorMinor
+    displayName: 'Version majeure.mineure (exemple: 1.2)'
     type: string
-    default: '1.0.0.5'
-  - name: allowIdentityChange
-    displayName: 'Accepter un nouveau certificat de signature (réinstallation requise pour les utilisateurs)'
-    type: boolean
-    default: false
+    default: ''
 
 variables:
   azureServiceConnection: certifbuddy-azure
   storageAccount: certifbuddy
   storageContainer: certifbuddy
-  signingSecureFile: certifbuddy-clickonce.pfx
-  publishDirectory: '$(Build.ArtifactStagingDirectory)\clickonce'
+  signingSecureFile: certifbuddy-authenticode.pfx
+  desktopRuntimeSecureFile: windowsdesktop-runtime-10-x64.exe
+  publishDirectory: '$(Build.ArtifactStagingDirectory)\installer'
+  historyDirectory: '$(Pipeline.Workspace)\release-history'
 
-# Managed DevOps Pool (Windows Server 2025 + Visual Studio 2026), created by
-# infrastructure/build-agents. The pool name matches its Azure resource name.
 pool:
   name: certifbuddy-mdp
 
@@ -27,10 +23,10 @@ lockBehavior: sequential
 
 stages:
   - stage: Release
-    displayName: Build, test and deploy ClickOnce
+    displayName: Build, test and publish Inno Setup
     jobs:
-      - deployment: PublishClickOnce
-        displayName: Publish CertifBuddy
+      - deployment: PublishInstaller
+        displayName: Publish Certif Buddy
         environment: certifbuddy-production
         strategy:
           runOnce:
@@ -38,39 +34,6 @@ stages:
               steps:
                 - checkout: self
                   clean: true
-
-                - download: none
-
-                - task: PowerShell@2
-                  displayName: Validate release version
-                  inputs:
-                    pwsh: true
-                    targetType: inline
-                    script: |
-                      if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+\.\d+$') {
-                          throw 'Use an explicit four-part ClickOnce version, without a wildcard.'
-                      }
-                      $parts = $env:RELEASE_VERSION.Split('.')
-                      foreach ($part in $parts) {
-                          if ([long]$part -gt 65535) { throw 'Each version part must be between 0 and 65535.' }
-                      }
-                      $validatedVersion = [version]$env:RELEASE_VERSION
-                      Write-Host "##vso[task.setvariable variable=ClickOnceVersion]$validatedVersion"
-                      Write-Host "##vso[build.updatebuildnumber]$(Build.BuildNumber)-$validatedVersion"
-                  env:
-                    RELEASE_VERSION: ${{ parameters.applicationVersion }}
-
-                - task: AzureCLI@2
-                  displayName: Check deployed version before tests
-                  inputs:
-                    azureSubscription: $(azureServiceConnection)
-                    scriptType: pscore
-                    scriptLocation: scriptPath
-                    scriptPath: tools\deployment\Test-ClickOnceReleaseVersion.ps1
-                    arguments: >-
-                      -ApplicationVersion "$(ClickOnceVersion)"
-                      -StorageAccount "$(storageAccount)"
-                      -Container "$(storageContainer)"
 
                 - task: UseDotNet@2
                   displayName: Install stable .NET 10 SDK
@@ -80,17 +43,38 @@ stages:
                     includePreviewVersions: false
 
                 - task: PowerShell@2
-                  displayName: Test deployment safeguards (no Azure writes)
-                  inputs:
-                    pwsh: true
-                    filePath: tools\deployment\Test-DeployClickOnce.ps1
-
-                - task: PowerShell@2
-                  displayName: Run application tests
+                  displayName: Validate major and minor
                   inputs:
                     pwsh: true
                     targetType: inline
                     script: |
+                      if ('${{ parameters.majorMinor }}' -notmatch '^\d+\.\d+$') {
+                          throw 'Major and minor are required, for example 1.2.'
+                      }
+                  env:
+                    MAJOR_MINOR: ${{ parameters.majorMinor }}
+
+                - task: PowerShell@2
+                  displayName: Resolve and reserve release version
+                  inputs:
+                    pwsh: true
+                    filePath: tools\deployment\Resolve-ReleaseVersion.ps1
+                    arguments: '-MajorMinor "${{ parameters.majorMinor }}" -HistoryDirectory "$(historyDirectory)"'
+
+                - task: PowerShell@2
+                  displayName: Prepare versioned skill
+                  inputs:
+                    pwsh: true
+                    filePath: tools\deployment\Prepare-SkillStaging.ps1
+                    arguments: '-Version "$(CertifBuddyVersion)" -OutputDirectory "$(Agent.TempDirectory)\skill-staging"'
+
+                - task: PowerShell@2
+                  displayName: Restore and test assets
+                  inputs:
+                    pwsh: true
+                    targetType: inline
+                    script: |
+                      dotnet restore .\CertifBuddy.sln
                       dotnet test .\CertifBuddy.Tests\CertifBuddy.Tests.csproj --configuration Release --logger trx --results-directory "$(Agent.TempDirectory)\test-results"
                       if ($LASTEXITCODE -ne 0) { throw 'Application tests failed.' }
 
@@ -102,89 +86,50 @@ stages:
                     testResultsFiles: '$(Agent.TempDirectory)\test-results\*.trx'
                     failTaskOnFailedTests: true
 
-                - task: DownloadSecureFile@1
-                  name: signingCertificate
-                  displayName: Download existing ClickOnce certificate
-                  inputs:
-                    secureFile: $(signingSecureFile)
-
                 - task: PowerShell@2
-                  displayName: Build and sign ClickOnce with Visual Studio MSBuild
+                  displayName: Publish desktop and CLI
                   inputs:
+                    pwsh: true
                     targetType: inline
                     script: |
                       $ErrorActionPreference = 'Stop'
-                      if ([string]::IsNullOrWhiteSpace($env:PFX_PASSWORD) -or $env:PFX_PASSWORD -eq ('$' + '(ClickOnceCertificatePassword)')) {
-                          throw 'Configure the secret pipeline variable ClickOnceCertificatePassword.'
-                      }
-                      $password = ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force
-                      $certificate = @(Import-PfxCertificate -FilePath $env:PFX_PATH -CertStoreLocation Cert:\CurrentUser\My -Password $password |
-                          Where-Object HasPrivateKey)
-                      if ($certificate.Count -ne 1) { throw 'The PFX must contain exactly one signing certificate with its private key.' }
-                      try {
-                          if ($certificate[0].NotAfter -le (Get-Date) -or $certificate[0].NotBefore -gt (Get-Date)) {
-                              throw 'The ClickOnce signing certificate is not currently valid.'
-                          }
-                          if ($certificate[0].NotAfter -lt (Get-Date).AddDays(30)) {
-                              Write-Warning "ClickOnce certificate expires on $($certificate[0].NotAfter.ToString('yyyy-MM-dd'))."
-                          }
-                          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-                          $msbuild = & $vswhere -latest -products * -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe'
-                          if ($LASTEXITCODE -ne 0 -or -not $msbuild) { throw 'Visual Studio 2026 MSBuild was not found.' }
-                          & ($msbuild | Select-Object -First 1) .\CertifBuddy.Desktop\CertifBuddy.Desktop.csproj /restore /t:Publish `
-                              /p:PublishProfile=ClickOnce.CI.pubxml /p:Configuration=Release `
-                              "/p:ApplicationVersion=$env:RELEASE_VERSION" /p:ApplicationRevision=0 `
-                              "/p:PublishDir=$env:PUBLISH_DIRECTORY\" `
-                              "/p:ManifestCertificateThumbprint=$($certificate[0].Thumbprint)"
-                          if ($LASTEXITCODE -ne 0) { throw 'ClickOnce publication failed.' }
-                          $sourcePackages = @(Get-ChildItem -LiteralPath (Join-Path $env:BUILD_SOURCESDIRECTORY                           'assets\default-packages') -Filter '*.bdeck' -File)
-                                                    # Only the versioned payload under "Application Files" counts; the publish root also holds a loose copy.
-                                                    $publishedPackageDirectories = @(Get-ChildItem -LiteralPath (Join-Path $env:PUBLISH_DIRECTORY 'Application Files') -Directory -Recurse -Filter 'DefaultPackages')
-                          if ($sourcePackages.Count -eq 0 -or $publishedPackageDirectories.Count -ne 1) {
-                              throw 'The ClickOnce publication is missing its bundled default packages.'
-                          }
-                                                    $publishedPackages = @(Get-ChildItem -LiteralPath $publishedPackageDirectories[0].FullName -Filter '*.bdeck.deploy' -File)
-                          if ($publishedPackages.Count -ne $sourcePackages.Count) {
-                              throw "Expected $($sourcePackages.Count) bundled packages, found $($publishedPackages.Count) in the ClickOnce publication."
-                          }
-                          foreach ($sourcePackage in $sourcePackages) {
-                              $publishedPackagePath = Join-Path $publishedPackageDirectories[0].FullName ($sourcePackage.Name + '.deploy')
-                              if (-not (Test-Path -LiteralPath $publishedPackagePath)) {
-                                  throw "The ClickOnce publication is missing default package $($sourcePackage.Name)."
-                              }
-                              if ((Get-FileHash -LiteralPath $sourcePackage.FullName).Hash -ne (Get-FileHash -LiteralPath $publishedPackagePath).Hash) {
-                                  throw "The ClickOnce package $($sourcePackage.Name) does not match the versioned source file."
-                              }
-                          }
-                          Write-Host "Verified $($publishedPackages.Count) bundled default packages in the ClickOnce payload."
-                      }
-                      finally {
-                          foreach ($item in $certificate) {
-                              Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($item.Thumbprint)" -Force
-                          }
-                      }
-                  env:
-                    PFX_PATH: $(signingCertificate.secureFilePath)
-                    PFX_PASSWORD: $(ClickOnceCertificatePassword)
-                    RELEASE_VERSION: $(ClickOnceVersion)
-                    PUBLISH_DIRECTORY: $(publishDirectory)
+                      dotnet publish .\CertifBuddy.Desktop\CertifBuddy.Desktop.csproj -c Release -r win-x64 --self-contained false -p:CertifBuddyVersion=$(CertifBuddyVersion) -o "$(publishDirectory)\desktop"
+                      dotnet publish .\tools\decks\CertifBuddy.Decks\CertifBuddy.Decks.csproj -c Release -r win-x64 --self-contained false -p:CertifBuddyVersion=$(CertifBuddyVersion) -p:DeckSkillSourceDirectory="$(Agent.TempDirectory)\skill-staging" -o "$(publishDirectory)\cli"
+                      if ($LASTEXITCODE -ne 0) { throw 'Application or CLI publication failed.' }
 
-                - task: PublishPipelineArtifact@1
-                  displayName: Retain signed ClickOnce publication
+                - task: DownloadSecureFile@1
+                  name: authenticodeCertificate
+                  displayName: Download Authenticode certificate
                   inputs:
-                    targetPath: $(publishDirectory)
-                    artifact: clickonce-$(ClickOnceVersion)
+                    secureFile: $(signingSecureFile)
+
+                - task: DownloadSecureFile@1
+                  name: desktopRuntime
+                  displayName: Download signed Desktop Runtime
+                  inputs:
+                    secureFile: $(desktopRuntimeSecureFile)
+
+                - task: PowerShell@2
+                  displayName: Compile and sign installer
+                  inputs:
+                    pwsh: true
+                    targetType: inline
+                    script: |
+                      $ErrorActionPreference = 'Stop'
+                      $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup 6" -Filter ISCC.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                      if (-not $iscc) { throw 'Inno Setup 6 was not found.' }
+                      New-Item -ItemType Directory -Path "$(publishDirectory)\prerequisites" -Force | Out-Null
+                      Copy-Item -LiteralPath "$(desktopRuntime.secureFilePath)" -Destination "$(publishDirectory)\prerequisites\windowsdesktop-runtime-10-x64.exe"
+                      & $iscc.FullName "/DSourceDir=$(publishDirectory)" "/DCertifBuddyVersion=$(CertifBuddyVersion)" ".\tools\installer\CertifBuddy.iss"
+                      if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
 
                 - task: AzureCLI@2
-                  displayName: Deploy payload, then deployment manifest
+                  displayName: Deploy signed installer and publish metadata
                   inputs:
                     azureSubscription: $(azureServiceConnection)
                     scriptType: pscore
-                    scriptLocation: scriptPath
-                    scriptPath: tools\deployment\Deploy-ClickOnce.ps1
-                    arguments: >-
-                      -PublishDirectory "$(publishDirectory)"
-                      -ApplicationVersion "$(ClickOnceVersion)"
-                      -StorageAccount "$(storageAccount)"
-                      -Container "$(storageContainer)"
-                      -AllowIdentityChange:$${{ parameters.allowIdentityChange }}
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      $files = Get-ChildItem "$(publishDirectory)\output" -Filter 'CertifBuddy-*-Setup.exe' -File
+                      if ($files.Count -ne 1) { throw 'Expected exactly one signed installer.' }
+                      & tools\deployment\Deploy-InnoSetupRelease.ps1 -Installer $files[0].FullName -Version "$(CertifBuddyVersion)" -StorageAccount "$(storageAccount)" -Container "$(storageContainer)"

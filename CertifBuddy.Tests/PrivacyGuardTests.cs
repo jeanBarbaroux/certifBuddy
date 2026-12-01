@@ -36,6 +36,10 @@ public sealed class PrivacyGuardTests
     [
         ("auto-start", Path.Combine("CertifBuddy.Desktop", "StartupRegistration.cs")),
         ("auto-start", Path.Combine("CertifBuddy.Desktop", "SystemThemeReader.cs")),
+        // The update mechanism is opt-in at launch and is the explicitly specified distribution path.
+        ("network", Path.Combine("CertifBuddy.Desktop", "UpdateClient.cs")),
+        // Launching the verified update installer is an explicit, confirmed update action.
+        ("external process", Path.Combine("CertifBuddy.Desktop", "App.xaml.cs")),
         // Explicit external navigation opens only the fixed resources wiki in the user's browser.
         ("network", Path.Combine("CertifBuddy.Desktop", "MainWindow.Navigation.cs"))
     ];

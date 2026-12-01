@@ -29,6 +29,11 @@ expose ses références comme ressources du serveur : utilise les mécanismes de
    commande et explique pourquoi à l'utilisateur.
 2. Sinon, lance `<deck> --version`.
 
+Le package emballe la version attendue du CLI : `{{CERTIFBUDDY_VERSION}}`.
+Compare uniquement les versions. Une absence ou un échec de démarrage du CLI bloque le workflow.
+Une divergence est conservée dans le contexte de la session comme piste de diagnostic et ne bloque pas
+automatiquement les opérations valides. Elle ne doit jamais masquer une erreur réelle de validation ou compilation.
+
 | Résultat | Cause | Action |
 |---|---|---|
 | `CertifBuddy.Decks <version> (schemaVersion 2, bdeck 1)` | Environnement prêt | Note la version pour le rapport, puis continue. |

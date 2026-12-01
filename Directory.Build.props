@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup>
+    <CertifBuddyVersion Condition="'$(CertifBuddyVersion)' == ''">1.0.0</CertifBuddyVersion>
+  </PropertyGroup>
+</Project>
