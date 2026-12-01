@@ -14,6 +14,8 @@ internal sealed class UpdateClient : IDisposable
 {
     private const string MetadataUrl = "https://certifbuddy.blob.core.windows.net/certifbuddy/latest.json";
     private const string ReleaseBaseUrl = "https://certifbuddy.blob.core.windows.net/certifbuddy/releases/";
+    private static readonly TimeSpan MetadataTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan InstallerDownloadTimeout = TimeSpan.FromMinutes(15);
     private readonly HttpClient _httpClient;
     private readonly Func<string, bool>? _verifySignature;
     private readonly bool _ownsHttpClient;
@@ -21,7 +23,7 @@ internal sealed class UpdateClient : IDisposable
     internal UpdateClient(HttpClient? httpClient = null, Func<string, bool>? verifySignature = null)
     {
         _ownsHttpClient = httpClient is null;
-        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        _httpClient = httpClient ?? new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
         _httpClient.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true };
         _verifySignature = verifySignature ?? VerifyAuthenticodeSignature;
     }
@@ -33,15 +35,17 @@ internal sealed class UpdateClient : IDisposable
     {
         try
         {
-            using var response = await _httpClient.GetAsync(MetadataUrl, cancellationToken);
+            using var metadataTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            metadataTimeout.CancelAfter(MetadataTimeout);
+            using var response = await _httpClient.GetAsync(MetadataUrl, metadataTimeout.Token);
             if (!response.IsSuccessStatusCode)
             {
                 return UpdateResult.Failed("Les informations de mise à jour sont indisponibles.");
             }
 
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            await using var stream = await response.Content.ReadAsStreamAsync(metadataTimeout.Token);
             var metadata = await JsonSerializer.DeserializeAsync<UpdateMetadata>(stream,
-                new JsonSerializerOptions { PropertyNameCaseInsensitive = true }, cancellationToken);
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true }, metadataTimeout.Token);
             if (metadata is null || !IsValidMetadata(metadata))
             {
                 return UpdateResult.Failed("Les informations de mise à jour sont invalides.");
@@ -79,7 +83,7 @@ internal sealed class UpdateClient : IDisposable
         }
         catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return UpdateResult.Failed("La recherche de mise à jour a dépassé le délai imparti.");
+            return UpdateResult.Failed("L’opération de mise à jour a dépassé le délai imparti.");
         }
         catch (JsonException)
         {
@@ -143,20 +147,22 @@ internal sealed class UpdateClient : IDisposable
         CancellationToken cancellationToken)
     {
         var temporaryPath = $"{installerPath}.download";
+        using var downloadTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        downloadTimeout.CancelAfter(InstallerDownloadTimeout);
         try
         {
             using var response = await _httpClient.GetAsync(
                 metadata.Url,
                 HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
+                downloadTimeout.Token);
             if (!response.IsSuccessStatusCode)
             {
                 return "L’installateur de mise à jour n’a pas pu être téléchargé.";
             }
-            await using (var source = await response.Content.ReadAsStreamAsync(cancellationToken))
+            await using (var source = await response.Content.ReadAsStreamAsync(downloadTimeout.Token))
             await using (var destination = File.Create(temporaryPath))
             {
-                await source.CopyToAsync(destination, cancellationToken);
+                await source.CopyToAsync(destination, downloadTimeout.Token);
             }
             if (!VerifySha256(temporaryPath, metadata.Sha256))
             {
