@@ -12,11 +12,11 @@ Une valeur majeure.mineure inférieure à l’historique précédent émet un av
 
 La pipeline prépare une copie de staging du skill, injecte la version commune, publie l’application WPF et le CLI Windows x64, vérifie les `.bdeck`, compile avec Inno Setup 6 puis signe l’exécutable distribué avec Authenticode.
 
-Le runtime Microsoft .NET Desktop 10 x64 doit être fourni comme Secure File signé Microsoft. Il est embarqué hors ligne dans l’installateur et exécuté uniquement si nécessaire.
+La pipeline télécharge le runtime Microsoft .NET Desktop 10.0.15 x64 depuis les métadonnées officielles .NET, vérifie son SHA-512 et sa signature Authenticode, puis l’embarque hors ligne dans l’installateur. Il est exécuté uniquement si nécessaire.
 
 ## Azure
 
-Configurer `certifbuddy-azure`, le conteneur `certifbuddy`, les Secure Files `certifbuddy-authenticode.pfx` et `windowsdesktop-runtime-10-x64.exe`, ainsi que l’environnement verrouillé `certifbuddy-production`.
+Configurer `certifbuddy-azure`, le conteneur `certifbuddy`, le Secure File de signature `certifbuddy-clickonce.pfx`, la variable secrète `AuthenticodeCertificatePassword`, `AuthenticodeExpectedPublisher`, ainsi que l’environnement verrouillé `certifbuddy-production`. Autoriser le pipeline à utiliser le Secure File.
 
 Le déploiement écrit d’abord `releases/<version>/CertifBuddy-<version>-Setup.exe`, vérifie le téléchargement public et son SHA-256, puis publie `latest.json` en dernier. Aucun ancien artefact n’est écrasé.
 

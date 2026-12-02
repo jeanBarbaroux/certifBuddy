@@ -15,7 +15,7 @@ variables:
   azureServiceConnection: certifbuddy-azure
   storageAccount: certifbuddy
   storageContainer: certifbuddy
-  signingSecureFile: certifbuddy-authenticode.pfx
+  signingSecureFile: certifbuddy-clickonce.pfx
   desktopRuntimeVersion: '10.0.15'
   publishDirectory: '$(Build.ArtifactStagingDirectory)\installer'
   authenticodeExpectedPublisher: $(AuthenticodeExpectedPublisher)
