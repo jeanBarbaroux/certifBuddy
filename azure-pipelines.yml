@@ -16,7 +16,7 @@ variables:
   storageAccount: certifbuddy
   storageContainer: certifbuddy
   signingSecureFile: certifbuddy-authenticode.pfx
-  desktopRuntimeSecureFile: windowsdesktop-runtime-10-x64.exe
+  desktopRuntimeVersion: '10.0.15'
   publishDirectory: '$(Build.ArtifactStagingDirectory)\installer'
   authenticodeExpectedPublisher: $(AuthenticodeExpectedPublisher)
 
@@ -141,12 +141,6 @@ stages:
                       New-Item -ItemType Directory -Path "$(publishDirectory)\tools\installer" -Force | Out-Null
                       Copy-Item -LiteralPath ".\tools\installer\Configure-CertifBuddy.ps1" -Destination "$(publishDirectory)\tools\installer\Configure-CertifBuddy.ps1"
 
-                - task: DownloadSecureFile@1
-                  name: desktopRuntime
-                  displayName: Download signed Desktop Runtime
-                  inputs:
-                    secureFile: $(desktopRuntimeSecureFile)
-
                 - task: PowerShell@2
                   displayName: Sign application payload and verify runtime
                   inputs:
@@ -156,7 +150,22 @@ stages:
                       $ErrorActionPreference = 'Stop'
                       if ([string]::IsNullOrWhiteSpace($env:PFX_PASSWORD)) { throw 'Configure secret variable AuthenticodeCertificatePassword.' }
                       if ([string]::IsNullOrWhiteSpace($env:EXPECTED_PUBLISHER)) { throw 'Configure AuthenticodeExpectedPublisher.' }
-                      $runtimeSignature = Get-AuthenticodeSignature -LiteralPath "$(desktopRuntime.secureFilePath)"
+                      $runtimeVersion = '$(desktopRuntimeVersion)'
+                      $releaseMetadata = Invoke-RestMethod -Uri 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json'
+                      $runtimeRelease = $releaseMetadata.releases |
+                          Where-Object { $_.'release-version' -eq $runtimeVersion } | Select-Object -First 1
+                      if (-not $runtimeRelease) { throw "The .NET Desktop Runtime release $runtimeVersion was not found." }
+                      $runtimeAsset = $runtimeRelease.windowsdesktop.files |
+                          Where-Object { $_.rid -eq 'win-x64' -and $_.name -eq 'windowsdesktop-runtime-win-x64.exe' } |
+                          Select-Object -First 1
+                      if (-not $runtimeAsset) { throw "The Windows x64 Desktop Runtime installer for $runtimeVersion was not found." }
+                      $runtimePath = Join-Path "$(Agent.TempDirectory)" 'windowsdesktop-runtime-10-x64.exe'
+                      Invoke-WebRequest -Uri $runtimeAsset.url -OutFile $runtimePath
+                      $runtimeHash = (Get-FileHash -LiteralPath $runtimePath -Algorithm SHA512).Hash.ToLowerInvariant()
+                      if ($runtimeHash -ne $runtimeAsset.hash.ToLowerInvariant()) {
+                          throw 'The downloaded Desktop Runtime does not match the official SHA-512 metadata.'
+                      }
+                      $runtimeSignature = Get-AuthenticodeSignature -LiteralPath $runtimePath
                       if ($runtimeSignature.Status -ne 'Valid' -or $runtimeSignature.SignerCertificate.Subject -notlike '*Microsoft Corporation*') {
                           throw 'The bundled Desktop Runtime is not signed by Microsoft or its signature is invalid.'
                       }
@@ -178,7 +187,7 @@ stages:
                           }
                       }
                       New-Item -ItemType Directory -Path "$(publishDirectory)\prerequisites" -Force | Out-Null
-                      Copy-Item -LiteralPath "$(desktopRuntime.secureFilePath)" -Destination "$(publishDirectory)\prerequisites\windowsdesktop-runtime-10-x64.exe"
+                      Copy-Item -LiteralPath $runtimePath -Destination "$(publishDirectory)\prerequisites\windowsdesktop-runtime-10-x64.exe"
                       $env:PFX_PASSWORD = $null
                   env:
                     PFX_PASSWORD: $(AuthenticodeCertificatePassword)
