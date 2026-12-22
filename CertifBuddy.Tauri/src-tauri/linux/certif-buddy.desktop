@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Certif Buddy
+Comment=Certif Buddy desktop application
+Exec=certifbuddytauri
+Icon=certifbuddytauri
+Terminal=false
+Categories=Education;
+NoDisplay=true
